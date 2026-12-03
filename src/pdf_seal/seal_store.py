@@ -35,23 +35,43 @@ def remove_white_background(img: Image.Image, threshold: int = 232) -> Image.Ima
     if total_px > 0 and transparent_count > total_px * 0.15:
         return rgba
 
-    pixels = list(rgba.tobytes())
-    new_bytes = bytearray(len(pixels))
-    for i in range(0, len(pixels), 4):
-        r, g, b, a = pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]
-        if a == 0:
-            new_bytes[i : i + 4] = (r, g, b, 0)
-            continue
-        brightness = min(r, g, b)
-        chroma = max(r, g, b) - min(r, g, b)
-        if brightness >= threshold and chroma < 30:
-            new_bytes[i : i + 4] = (r, g, b, 0)
-        elif brightness >= threshold - 25 and chroma < 35:
-            factor = max(0.0, min(1.0, (threshold - brightness) / 25.0))
-            new_bytes[i : i + 4] = (r, g, b, int(a * factor))
-        else:
-            new_bytes[i : i + 4] = (r, g, b, a)
-    return Image.frombytes("RGBA", rgba.size, bytes(new_bytes))
+    try:
+        import numpy as np
+
+        arr = np.array(rgba, dtype=np.uint8)
+        rgb = arr[:, :, :3].astype(np.int16)
+        a = arr[:, :, 3].astype(np.float32)
+        brightness = rgb.min(axis=2)
+        chroma = rgb.max(axis=2) - brightness
+
+        hard_bg = (brightness >= threshold) & (chroma < 30)
+        soft_bg = (~hard_bg) & (brightness >= threshold - 25) & (chroma < 35)
+
+        a = np.where(hard_bg, 0.0, a)
+        if np.any(soft_bg):
+            factor = np.clip((threshold - brightness) / 25.0, 0.0, 1.0)
+            a = np.where(soft_bg, a * factor, a)
+
+        arr[:, :, 3] = np.clip(a, 0, 255).astype(np.uint8)
+        return Image.fromarray(arr, mode="RGBA")
+    except ImportError:
+        pixels = list(rgba.tobytes())
+        new_bytes = bytearray(len(pixels))
+        for i in range(0, len(pixels), 4):
+            r, g, b, a = pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]
+            if a == 0:
+                new_bytes[i : i + 4] = (r, g, b, 0)
+                continue
+            brightness = min(r, g, b)
+            chroma = max(r, g, b) - min(r, g, b)
+            if brightness >= threshold and chroma < 30:
+                new_bytes[i : i + 4] = (r, g, b, 0)
+            elif brightness >= threshold - 25 and chroma < 35:
+                factor = max(0.0, min(1.0, (threshold - brightness) / 25.0))
+                new_bytes[i : i + 4] = (r, g, b, int(a * factor))
+            else:
+                new_bytes[i : i + 4] = (r, g, b, a)
+        return Image.frombytes("RGBA", rgba.size, bytes(new_bytes))
 
 
 def trim_transparent_margins(img: Image.Image, alpha_threshold: int = 10) -> Image.Image:
@@ -178,9 +198,11 @@ class SealStore:
         out_path = self.seals_dir / filename
 
         with Image.open(io.BytesIO(image_bytes)) as im:
+            if max(im.size) > 1200:
+                im.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
             processed = remove_white_background(im) if clean_background else im.convert("RGBA")
             processed = trim_transparent_margins(processed)
-            processed.save(out_path, format="PNG")
+            processed.save(out_path, format="PNG", optimize=True)
             w, h = processed.size
 
         seal = SealInfo(

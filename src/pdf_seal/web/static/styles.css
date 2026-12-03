@@ -766,8 +766,10 @@ input[type="range"] {
   background: #e2e8f0;
 }
 
-.preview-modal-body img {
+.preview-modal-body img,
+.preview-modal-body canvas {
   max-width: 100%;
+  height: auto;
   box-shadow: var(--shadow);
   background: #fff;
 }

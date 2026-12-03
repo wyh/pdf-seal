@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pymupdf as fitz
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -58,6 +59,7 @@ LOGIN_MAX_ATTEMPTS = 5
 
 def create_app(seal_store: SealStore | None = None, access_password: str | None = None) -> FastAPI:
     app = FastAPI(title="PDF 电子签章与水印工具", version="0.1.0")
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     store = seal_store or SealStore()
     docs_cache: OrderedDict[str, _StoredPdf] = OrderedDict()
 
@@ -176,7 +178,11 @@ def create_app(seal_store: SealStore | None = None, access_password: str | None 
         if not found:
             raise HTTPException(status_code=404, detail="未找到指定印章")
         _, path = found
-        return FileResponse(path, media_type="image/png")
+        return FileResponse(
+            path,
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
 
     @app.post("/api/seals", response_model=SealInfo)
     async def upload_seal(

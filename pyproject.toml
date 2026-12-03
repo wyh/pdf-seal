@@ -31,4 +31,4 @@ pdf-seal = "pdf_seal.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pdf_seal = ["web/static/*", "defaults/*"]
+pdf_seal = ["web/static/*", "web/static/vendor/*", "defaults/*"]

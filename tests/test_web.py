@@ -29,10 +29,13 @@ def test_web_upload_detect_and_export(tmp_path: Path) -> None:
     app = create_app(SealStore(seals_dir=tmp_path, seed_defaults=True))
     client = TestClient(app)
 
-    # Homepage serves HTML
+    # Homepage & vendored client-side PDF libs
     home = client.get("/")
     assert home.status_code == 200
     assert "PDF 电子签章与水印工作台" in home.text
+    assert client.get("/vendor/pdf-lib.min.js").status_code == 200
+    assert client.get("/vendor/pdf.min.js").status_code == 200
+    assert client.get("/vendor/pdf.worker.min.js").status_code == 200
 
     # List seals
     seals_res = client.get("/api/seals")

@@ -20,7 +20,7 @@
         <input id="pdfFileInput" type="file" accept="application/pdf,.pdf" hidden />
         上传 PDF 文件
       </label>
-      <button id="btnServerPreview" class="btn btn-secondary" disabled title="使用后端 PyMuPDF 渲染当前页最终效果">
+      <button id="btnServerPreview" class="btn btn-secondary" disabled title="预览导出后的当前页最终效果">
         渲染效果预览
       </button>
       <button id="btnExportPdf" class="btn btn-primary" disabled>
@@ -137,11 +137,11 @@
         <div id="emptyDropzone" class="empty-dropzone">
           <div class="drop-icon">PDF</div>
           <h3>拖拽 PDF 文件到此处，或点击右上角「上传 PDF 文件」</h3>
-          <p>上传后将自动识别 PDF 中的公司名称与签章位置，支持自由指定公司、拖动微调及添加中文水印。</p>
+          <p>PDF 均在浏览器本地解析、渲染与导出（无需上传原文件），支持拖拽盖章、缩放微调及中文水印。</p>
         </div>
 
         <div id="pageStage" class="page-stage hidden">
-          <img id="pageImage" class="page-image" alt="PDF Page" draggable="false" />
+          <canvas id="pageCanvas" class="page-image"></canvas>
           <div id="watermarkOverlay" class="watermark-overlay"></div>
           <div id="candidateOverlay" class="candidate-overlay"></div>
           <div id="stampOverlay" class="stamp-overlay"></div>
@@ -296,15 +296,15 @@
     </div>
   </div>
 
-  <!-- Modal: Server Preview -->
+  <!-- Modal: Export Preview -->
   <div id="previewModal" class="modal hidden">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <h3>后端渲染精准效果预览（当前页）</h3>
+        <h3>导出效果预览（当前页）</h3>
         <button id="btnClosePreviewModal" class="btn btn-xs btn-ghost">关闭</button>
       </div>
       <div class="preview-modal-body">
-        <img id="serverPreviewImg" alt="Server preview" />
+        <canvas id="serverPreviewCanvas"></canvas>
       </div>
     </div>
   </div>
@@ -336,6 +336,8 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
+  <script src="/vendor/pdf.min.js"></script>
+  <script src="/vendor/pdf-lib.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

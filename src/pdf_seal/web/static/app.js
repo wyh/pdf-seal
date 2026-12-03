@@ -1,11 +1,64 @@
 const MM_TO_PT = 72 / 25.4;
 const BASE_PX_PER_PT = 1.22;
 
+if (window.pdfjsLib) {
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdf.worker.min.js";
+}
+
+const DEFAULT_ANCHOR_KEYWORDS = [
+  "甲方（盖章）",
+  "甲方(盖章)",
+  "乙方（盖章）",
+  "乙方(盖章)",
+  "丙方（盖章）",
+  "丙方(盖章)",
+  "甲方（签章）",
+  "甲方(签章)",
+  "乙方（签章）",
+  "乙方(签章)",
+  "甲方（签字）",
+  "甲方(签字)",
+  "乙方（签字）",
+  "乙方(签字)",
+  "单位盖章",
+  "公司盖章",
+  "加盖公章",
+  "法定代表人或授权代表（签章）",
+  "盖章处",
+  "签章处",
+  "签字处",
+  "签名处",
+  "用章处",
+  "（盖章）",
+  "(盖章)",
+  "（签章）",
+  "(签章)",
+  "（签字）",
+  "(签字)",
+  "（公章）",
+  "(公章)",
+  "签章",
+  "签字",
+  "签名",
+  "盖章",
+  "公章",
+];
+
+const COMPANY_NAME_RE =
+  /[\u4e00-\u9fa5A-Za-z0-9·()（）]{2,36}(?:有限责任公司|股份有限公司|集团有限公司|科技有限公司|有限公司|分公司)/g;
+const LEADING_ROLE_PREFIX_RE =
+  /^(?:甲方|乙方|丙方|丁方|委托方|受托方|采购方|供应方|买方|卖方|发包人|承包人|出租方|承租方|承建方|建设方|单位名称|公司名称|企业名称|开户名称|名称|单位|签章|盖章|公章|经办人|签署方|合作方)(?:[（(][^）)]{1,12}[）)])?[：:\s]*/;
+
 const state = {
   seals: [],
+  sealBytesCache: new Map(),
+  sealImageCache: new Map(),
   activeSealId: null,
   docId: null,
   filename: "",
+  pdfBytes: null,
+  pdfDoc: null,
+  renderTask: null,
   detection: null,
   currentPage: 1,
   zoom: 1,
@@ -64,7 +117,7 @@ const els = {
   canvasViewport: document.getElementById("canvasViewport"),
   emptyDropzone: document.getElementById("emptyDropzone"),
   pageStage: document.getElementById("pageStage"),
-  pageImage: document.getElementById("pageImage"),
+  pageCanvas: document.getElementById("pageCanvas"),
   watermarkOverlay: document.getElementById("watermarkOverlay"),
   candidateOverlay: document.getElementById("candidateOverlay"),
   stampOverlay: document.getElementById("stampOverlay"),
@@ -103,7 +156,7 @@ const els = {
   sealCleanBgInput: document.getElementById("sealCleanBgInput"),
   previewModal: document.getElementById("previewModal"),
   btnClosePreviewModal: document.getElementById("btnClosePreviewModal"),
-  serverPreviewImg: document.getElementById("serverPreviewImg"),
+  serverPreviewCanvas: document.getElementById("serverPreviewCanvas"),
   btnLogout: document.getElementById("btnLogout"),
   loginOverlay: document.getElementById("loginOverlay"),
   loginForm: document.getElementById("loginForm"),
@@ -133,6 +186,15 @@ function currentPageMeta() {
   return state.detection.pages.find((p) => p.page === state.currentPage) || null;
 }
 
+function escapeHtml(str) {
+  return String(str)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+// --- Seal Library & Client-side Image Preprocessing ---
 async function fetchSeals() {
   const res = await fetch("/api/seals");
   if (res.status === 401) {
@@ -150,10 +212,202 @@ async function fetchSeals() {
   renderSealSelects();
 }
 
+async function getSealPngBytes(sealId) {
+  if (state.sealBytesCache.has(sealId)) {
+    return state.sealBytesCache.get(sealId);
+  }
+  const res = await fetch(`/api/seals/${sealId}/image`);
+  if (res.status === 401) {
+    showLoginGate("登录已失效，请重新输入访问密码");
+    throw new Error("未登录");
+  }
+  if (!res.ok) throw new Error(`加载印章失败 (${sealId})`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  state.sealBytesCache.set(sealId, bytes);
+  return bytes;
+}
+
+async function getSealHtmlImage(sealId) {
+  if (state.sealImageCache.has(sealId)) {
+    return state.sealImageCache.get(sealId);
+  }
+  const bytes = await getSealPngBytes(sealId);
+  const blob = new Blob([bytes], { type: "image/png" });
+  const url = URL.createObjectURL(blob);
+  const img = await new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = reject;
+    im.src = url;
+  });
+  state.sealImageCache.set(sealId, img);
+  return img;
+}
+
+/**
+ * Downscale oversized phone photos and cleanly remove white/paper background + tight crop
+ * right in the browser before uploading over network/tunnel.
+ */
+async function preprocessSealUpload(file, cleanBackground) {
+  const bitmap = await createImageBitmap(file);
+  const maxDim = 960;
+  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+  const w = Math.max(1, Math.round(bitmap.width * scale));
+  const h = Math.max(1, Math.round(bitmap.height * scale));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(bitmap, 0, 0, w, h);
+  bitmap.close();
+
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+
+  if (cleanBackground) {
+    let transparentCount = 0;
+    let totalBright = 0;
+    let lowChromaCount = 0;
+    const total = w * h;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const a = data[i + 3];
+      if (a < 200) transparentCount += 1;
+      const mn = Math.min(r, g, b);
+      const mx = Math.max(r, g, b);
+      totalBright += (r + g + b) / 3;
+      if (mx - mn < 32) lowChromaCount += 1;
+    }
+
+    if (transparentCount <= total * 0.15) {
+      const avgBright = totalBright / total;
+      const isPaperPhoto = avgBright < 215 && lowChromaCount > total * 0.92;
+      if (isPaperPhoto) {
+        // Local box-averaged illumination subtraction for gray paper signature photos
+        const gray = new Float32Array(total);
+        for (let idx = 0, p = 0; idx < total; idx += 1, p += 4) {
+          gray[idx] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        }
+        const radius = Math.max(18, Math.round(Math.min(w, h) * 0.045));
+        const bg = boxBlurGray(gray, w, h, radius);
+        for (let idx = 0, p = 0; idx < total; idx += 1, p += 4) {
+          const diff = bg[idx] - gray[idx];
+          const norm = Math.max(0, Math.min(1, (diff - 12) / 30));
+          const alpha = Math.round(Math.pow(norm, 0.78) * 255);
+          data[p] = 24;
+          data[p + 1] = 24;
+          data[p + 2] = 27;
+          data[p + 3] = alpha;
+        }
+      } else {
+        const threshold = 232;
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+          const a = data[i + 3];
+          const brightness = Math.min(r, g, b);
+          const chroma = Math.max(r, g, b) - brightness;
+          if (brightness >= threshold && chroma < 30) {
+            data[i + 3] = 0;
+          } else if (brightness >= threshold - 25 && chroma < 35) {
+            const factor = Math.max(0, Math.min(1, (threshold - brightness) / 25));
+            data[i + 3] = Math.round(a * factor);
+          }
+        }
+      }
+      ctx.putImageData(imgData, 0, 0);
+    }
+  }
+
+  // Tight crop around non-transparent pixels
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  const croppedData = ctx.getImageData(0, 0, w, h).data;
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      if (croppedData[(y * w + x) * 4 + 3] > 10) {
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  let outCanvas = canvas;
+  if (maxX >= minX && maxY >= minY) {
+    const cw = maxX - minX + 1;
+    const ch = maxY - minY + 1;
+    outCanvas = document.createElement("canvas");
+    outCanvas.width = cw;
+    outCanvas.height = ch;
+    outCanvas.getContext("2d").drawImage(canvas, minX, minY, cw, ch, 0, 0, cw, ch);
+  }
+
+  const blob = await new Promise((resolve) => outCanvas.toBlob(resolve, "image/png"));
+  return blob;
+}
+
+function boxBlurGray(src, w, h, radius) {
+  // Two-pass separable O(w*h) running sum blur
+  const tmp = new Float32Array(w * h);
+  const dst = new Float32Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    const rowOff = y * w;
+    let sum = 0;
+    let count = 0;
+    for (let x = 0; x <= Math.min(w - 1, radius); x += 1) {
+      sum += src[rowOff + x];
+      count += 1;
+    }
+    for (let x = 0; x < w; x += 1) {
+      tmp[rowOff + x] = sum / count;
+      const removeIdx = x - radius;
+      const addIdx = x + radius + 1;
+      if (removeIdx >= 0) {
+        sum -= src[rowOff + removeIdx];
+        count -= 1;
+      }
+      if (addIdx < w) {
+        sum += src[rowOff + addIdx];
+        count += 1;
+      }
+    }
+  }
+  for (let x = 0; x < w; x += 1) {
+    let sum = 0;
+    let count = 0;
+    for (let y = 0; y <= Math.min(h - 1, radius); y += 1) {
+      sum += tmp[y * w + x];
+      count += 1;
+    }
+    for (let y = 0; y < h; y += 1) {
+      dst[y * w + x] = sum / count;
+      const removeIdx = y - radius;
+      const addIdx = y + radius + 1;
+      if (removeIdx >= 0) {
+        sum -= tmp[removeIdx * w + x];
+        count -= 1;
+      }
+      if (addIdx < h) {
+        sum += tmp[addIdx * w + x];
+        count += 1;
+      }
+    }
+  }
+  return dst;
+}
+
 function renderSeals() {
   els.sealList.innerHTML = "";
   if (state.seals.length === 0) {
-    els.sealList.innerHTML = '<div class="muted-empty">暂无印章，请点击右上角上传</div>';
+    els.sealList.innerHTML = '<div class="muted-empty">暂无印章或签名，请点击右上角「+ 上传」添加</div>';
     return;
   }
   for (const seal of state.seals) {
@@ -162,7 +416,7 @@ function renderSeals() {
     card.draggable = true;
     card.title = "按住拖拽到右侧 PDF 页面，或双击放到页面中央";
     card.innerHTML = `
-      <img class="seal-thumb" src="/api/seals/${seal.id}/image" alt="${seal.name}" draggable="false" />
+      <img class="seal-thumb" src="/api/seals/${seal.id}/image" alt="${escapeHtml(seal.name)}" draggable="false" />
       <div class="seal-meta">
         <div class="seal-name">${escapeHtml(seal.name)}</div>
         <div class="seal-company" title="${escapeHtml(seal.company_name || "")}">
@@ -188,7 +442,7 @@ function renderSeals() {
     });
     card.addEventListener("dblclick", () => {
       const meta = currentPageMeta();
-      if (!meta || !state.docId) return;
+      if (!meta || !state.pdfDoc) return;
       addStampAt(seal, meta.width_pt / 2, meta.height_pt / 2);
       showToast(`已将「${seal.name}」放到第 ${state.currentPage} 页中央，可拖拽调整`);
     });
@@ -216,7 +470,10 @@ function renderSeals() {
 
 function renderSealSelects() {
   const optionsHtml = state.seals
-    .map((s) => `<option value="${s.id}">${escapeHtml(s.name)}${s.company_name ? " - " + escapeHtml(s.company_name) : ""}</option>`)
+    .map(
+      (s) =>
+        `<option value="${s.id}">${escapeHtml(s.name)}${s.company_name ? " - " + escapeHtml(s.company_name) : ""}</option>`
+    )
     .join("");
   els.specifiedSealSelect.innerHTML = optionsHtml;
   els.straddleSealSelect.innerHTML = optionsHtml;
@@ -224,71 +481,381 @@ function renderSealSelects() {
   if (state.straddle.seal_id) els.straddleSealSelect.value = state.straddle.seal_id;
 }
 
-function escapeHtml(str) {
-  return String(str)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-
 function matchSealByCompanyName(companyName) {
   const clean = (companyName || "").replace(/\s+/g, "");
-  if (!clean) return getSeal(state.activeSealId);
+  if (!clean) return null;
+  let best = null;
+  let bestScore = 0;
   for (const s of state.seals) {
     const terms = [s.company_name, ...(s.aliases || []), s.name].filter(Boolean);
     for (const t of terms) {
       const tc = t.replace(/\s+/g, "");
-      if (tc && (tc === clean || tc.includes(clean) || clean.includes(tc))) {
-        return s;
+      if (!tc) continue;
+      if (tc === clean) return s;
+      if (tc.includes(clean) || clean.includes(tc)) {
+        if (tc.length > bestScore) {
+          bestScore = tc.length;
+          best = s;
+        }
       }
     }
   }
-  return null;
+  return best;
 }
 
+// --- Client-Side PDF Loading & Text/Position Detection ---
 async function uploadPdfFile(file) {
   if (!file) return;
-  const form = new FormData();
-  form.append("file", file);
-  showToast("正在解析并识别 PDF 公司与签章位置...");
-  const res = await fetch("/api/pdfs/upload", { method: "POST", body: form });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    showToast(err.detail || "PDF 上传失败");
-    return;
+  showToast("正在本地解析 PDF...");
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const pdfDoc = await window.pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+    state.pdfBytes = bytes;
+    state.pdfDoc = pdfDoc;
+    state.docId = `local_${Date.now()}`;
+    state.filename = file.name || "document.pdf";
+    state.currentPage = 1;
+    state.stamps = [];
+    state.selectedStampId = null;
+
+    const stem = state.filename.replace(/\.pdf$/i, "");
+    els.exportFilename.value = `${stem}_signed.pdf`;
+
+    state.detection = await detectPositionsInBrowser(pdfDoc);
+
+    if (state.detection.detected_companies.length > 0) {
+      const firstCompany = state.detection.detected_companies[0];
+      els.specifiedCompanyInput.value = firstCompany;
+      const matched = matchSealByCompanyName(firstCompany);
+      if (matched) {
+        els.specifiedSealSelect.value = matched.id;
+        state.activeSealId = matched.id;
+        renderSeals();
+      }
+    }
+
+    updateControlEnablement();
+    renderDetectionPanel();
+    await renderCurrentPage();
+    showToast(`已打开 ${state.filename}（${pdfDoc.numPages} 页，本地秒开）`);
+  } catch (err) {
+    console.error(err);
+    showToast(`PDF 解析失败: ${err.message || err}`);
   }
-  const data = await res.json();
-  state.docId = data.doc_id;
-  state.filename = data.filename;
-  state.detection = data.detection;
-  state.currentPage = 1;
-  state.stamps = [];
-  state.selectedStampId = null;
+}
 
-  const stem = data.filename.replace(/\.pdf$/i, "");
-  els.exportFilename.value = `${stem}_signed.pdf`;
+function boxesOverlap(a, b, threshold = 0.55) {
+  const ix0 = Math.max(a[0], b[0]);
+  const iy0 = Math.max(a[1], b[1]);
+  const ix1 = Math.min(a[2], b[2]);
+  const iy1 = Math.min(a[3], b[3]);
+  if (ix1 <= ix0 || iy1 <= iy0) return false;
+  const inter = (ix1 - ix0) * (iy1 - iy0);
+  const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+  const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+  return inter / Math.min(areaA, areaB) >= threshold;
+}
 
-  // Auto-populate specified company input with first detected company
-  if (data.detection.detected_companies.length > 0) {
-    const firstCompany = data.detection.detected_companies[0];
-    els.specifiedCompanyInput.value = firstCompany;
-    const matched = matchSealByCompanyName(firstCompany);
-    if (matched) {
-      els.specifiedSealSelect.value = matched.id;
-      state.activeSealId = matched.id;
-      renderSeals();
+function cleanCompanyMatch(raw) {
+  let cleaned = raw.replace(/^[ ：:，,、；;|/\t（）()]+|[ ：:，,、；;|/\t（）()]+$/g, "");
+  while (true) {
+    const next = cleaned.replace(LEADING_ROLE_PREFIX_RE, "").replace(/^[ ：:，,、；;|/\t]+|[ ：:，,、；;|/\t]+$/g, "");
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  if ((cleaned.startsWith("（") && !cleaned.endsWith("）")) || (cleaned.startsWith("(") && !cleaned.endsWith(")"))) {
+    cleaned = cleaned.slice(1);
+  }
+  return cleaned.trim();
+}
+
+function findAllSubstrings(text, query) {
+  const res = [];
+  if (!query) return res;
+  let pos = 0;
+  while (true) {
+    const idx = text.indexOf(query, pos);
+    if (idx === -1) break;
+    res.push([idx, idx + query.length]);
+    pos = idx + query.length;
+  }
+  return res;
+}
+
+function unionBoxes(boxes) {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const b of boxes) {
+    if (b[0] < x0) x0 = b[0];
+    if (b[1] < y0) y0 = b[1];
+    if (b[2] > x1) x1 = b[2];
+    if (b[3] > y1) y1 = b[3];
+  }
+  return [
+    Math.round(x0 * 100) / 100,
+    Math.round(y0 * 100) / 100,
+    Math.round(x1 * 100) / 100,
+    Math.round(y1 * 100) / 100,
+  ];
+}
+
+async function extractLinesFromPdfJs(pdfDoc) {
+  const pagesMeta = [];
+  const allLines = [];
+
+  for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum += 1) {
+    const page = await pdfDoc.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1.0 });
+    pagesMeta.push({
+      page: pageNum,
+      width_pt: Math.round(viewport.width * 100) / 100,
+      height_pt: Math.round(viewport.height * 100) / 100,
+      width_mm: Math.round((viewport.width * 25.4 / 72) * 100) / 100,
+      height_mm: Math.round((viewport.height * 25.4 / 72) * 100) / 100,
+    });
+
+    const tc = await page.getTextContent();
+    const rawItems = [];
+    for (const item of tc.items) {
+      if (!item.str || !item.str.trim()) continue;
+      const tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
+      const x0 = tx[4];
+      const yBase = tx[5];
+      const fontH = Math.max(8, item.height || Math.hypot(tx[2], tx[3]) || 12);
+      const w = Math.max(2, item.width || fontH * item.str.length * 0.6);
+      rawItems.push({
+        str: item.str,
+        x0,
+        yBase,
+        bbox: [x0, yBase - fontH * 0.85, x0 + w, yBase + fontH * 0.15],
+        fontH,
+      });
+    }
+
+    rawItems.sort((a, b) => a.yBase - b.yBase || a.x0 - b.x0);
+    const lines = [];
+    for (const it of rawItems) {
+      const target = lines.find((ln) => Math.abs(ln.yBase - it.yBase) <= Math.max(4, it.fontH * 0.45));
+      if (target) {
+        target.items.push(it);
+      } else {
+        lines.push({ yBase: it.yBase, items: [it] });
+      }
+    }
+
+    for (const ln of lines) {
+      ln.items.sort((a, b) => a.x0 - b.x0);
+      const fullText = ln.items.map((it) => it.str).join(" ").trim();
+      let compactText = "";
+      const compactBoxes = [];
+      for (const it of ln.items) {
+        const chars = Array.from(it.str);
+        const step = (it.bbox[2] - it.bbox[0]) / Math.max(1, chars.length);
+        for (let i = 0; i < chars.length; i += 1) {
+          const ch = chars[i];
+          if (!/\s/.test(ch)) {
+            compactText += ch;
+            compactBoxes.push([
+              it.bbox[0] + i * step,
+              it.bbox[1],
+              it.bbox[0] + (i + 1) * step,
+              it.bbox[3],
+            ]);
+          }
+        }
+      }
+      if (!compactText) continue;
+      allLines.push({
+        page: pageNum,
+        full_text: fullText,
+        compact_text: compactText,
+        compact_bboxes: compactBoxes,
+        bbox: unionBoxes(compactBoxes),
+      });
+    }
+  }
+  return { pagesMeta, allLines };
+}
+
+async function detectPositionsInBrowser(pdfDoc, targetCompanies = [], keywords = [], includeDefaultAnchors = true) {
+  const { pagesMeta, allLines } = await extractLinesFromPdfJs(pdfDoc);
+  const discoveredCompanies = [];
+  const seenCompanies = new Set();
+  const candidates = [];
+  let seq = 0;
+
+  const nextId = (prefix) => `${prefix}_${++seq}`;
+  const registerCompany = (name) => {
+    if (name && !seenCompanies.has(name)) {
+      seenCompanies.add(name);
+      discoveredCompanies.push(name);
+    }
+  };
+  const addCandidate = (cand) => {
+    for (const existing of candidates) {
+      if (existing.page === cand.page && existing.kind === cand.kind && boxesOverlap(existing.bbox, cand.bbox, 0.55)) {
+        if (cand.matched_text.length > existing.matched_text.length) {
+          existing.matched_text = cand.matched_text;
+          existing.bbox = cand.bbox;
+          existing.suggested_seal_id = cand.suggested_seal_id || existing.suggested_seal_id;
+          existing.suggested_company_name = cand.suggested_company_name || existing.suggested_company_name;
+        }
+        return;
+      }
+    }
+    candidates.push(cand);
+  };
+
+  // 1. User-specified companies
+  const specifiedClean = targetCompanies.map((c) => c.replace(/\s+/g, "")).filter(Boolean);
+  for (const line of allLines) {
+    for (const query of specifiedClean) {
+      for (const [s, e] of findAllSubstrings(line.compact_text, query)) {
+        const bbox = unionBoxes(line.compact_bboxes.slice(s, e));
+        const seal = matchSealByCompanyName(query);
+        registerCompany(query);
+        addCandidate({
+          id: nextId("company"),
+          page: line.page,
+          kind: "company",
+          matched_text: query,
+          context_text: line.full_text,
+          bbox,
+          suggested_seal_id: seal ? seal.id : null,
+          suggested_company_name: query,
+          score: 1.0,
+        });
+      }
     }
   }
 
-  updateControlEnablement();
-  renderDetectionPanel();
-  await renderCurrentPage();
-  showToast(`已加载 ${data.filename}，识别到 ${data.detection.candidates.length} 个候选位置`);
+  // 2. Registered seal company names & aliases
+  for (const line of allLines) {
+    for (const seal of state.seals) {
+      const terms = [seal.company_name, ...(seal.aliases || [])].filter(Boolean);
+      for (const term of terms) {
+        const cleanTerm = term.replace(/\s+/g, "");
+        if (cleanTerm.length < 2) continue;
+        for (const [s, e] of findAllSubstrings(line.compact_text, cleanTerm)) {
+          const bbox = unionBoxes(line.compact_bboxes.slice(s, e));
+          const compName = seal.company_name || cleanTerm;
+          registerCompany(compName);
+          addCandidate({
+            id: nextId("company"),
+            page: line.page,
+            kind: "company",
+            matched_text: cleanTerm,
+            context_text: line.full_text,
+            bbox,
+            suggested_seal_id: seal.id,
+            suggested_company_name: compName,
+            score: 0.98,
+          });
+        }
+      }
+    }
+  }
+
+  // 3. Auto-discover Chinese company names via regex
+  for (const line of allLines) {
+    const segments = line.compact_text.split(/[：:、，,；;|\t]/);
+    let offset = 0;
+    for (const seg of segments) {
+      const segStart = line.compact_text.indexOf(seg, offset);
+      if (segStart === -1) continue;
+      offset = segStart + seg.length;
+      COMPANY_NAME_RE.lastIndex = 0;
+      let m;
+      while ((m = COMPANY_NAME_RE.exec(seg)) !== null) {
+        const cleaned = cleanCompanyMatch(m[0]);
+        if (cleaned.length < 4) continue;
+        const relIdx = m[0].indexOf(cleaned);
+        if (relIdx === -1) continue;
+        const absStart = segStart + m.index + relIdx;
+        const absEnd = absStart + cleaned.length;
+        if (absEnd > line.compact_bboxes.length) continue;
+        const bbox = unionBoxes(line.compact_bboxes.slice(absStart, absEnd));
+        const seal = matchSealByCompanyName(cleaned);
+        registerCompany(cleaned);
+        addCandidate({
+          id: nextId("company"),
+          page: line.page,
+          kind: "company",
+          matched_text: cleaned,
+          context_text: line.full_text,
+          bbox,
+          suggested_seal_id: seal ? seal.id : null,
+          suggested_company_name: cleaned,
+          score: seal ? 0.92 : 0.85,
+        });
+      }
+    }
+  }
+
+  // 4. Anchor keywords & custom keywords
+  const searchAnchors = [];
+  for (const kw of keywords) {
+    const cleanKw = kw.replace(/\s+/g, "");
+    if (cleanKw) searchAnchors.push([cleanKw, "custom"]);
+  }
+  if (includeDefaultAnchors) {
+    for (const kw of DEFAULT_ANCHOR_KEYWORDS) {
+      searchAnchors.push([kw, "anchor"]);
+    }
+  }
+  searchAnchors.sort((a, b) => b[0].length - a[0].length);
+
+  for (let i = 0; i < allLines.length; i += 1) {
+    const line = allLines[i];
+    const matchedSpans = [];
+    for (const [kw, kind] of searchAnchors) {
+      for (const [s, e] of findAllSubstrings(line.compact_text, kw)) {
+        if (matchedSpans.some(([ms, me]) => !(e <= ms || s >= me))) continue;
+        matchedSpans.push([s, e]);
+        const bbox = unionBoxes(line.compact_bboxes.slice(s, e));
+        let suggestedSeal = matchSealByCompanyName(line.compact_text);
+        if (!suggestedSeal) {
+          for (let j = Math.max(0, i - 2); j <= Math.min(allLines.length - 1, i + 2); j += 1) {
+            const nb = allLines[j];
+            if (nb.page !== line.page) continue;
+            if (Math.abs(nb.bbox[0] - line.bbox[0]) < 220 && Math.abs(nb.bbox[1] - line.bbox[1]) < 90) {
+              const sMatch = matchSealByCompanyName(nb.compact_text);
+              if (sMatch) {
+                suggestedSeal = sMatch;
+                break;
+              }
+            }
+          }
+        }
+        addCandidate({
+          id: nextId(kind),
+          page: line.page,
+          kind,
+          matched_text: kw,
+          context_text: line.full_text,
+          bbox,
+          suggested_seal_id: suggestedSeal ? suggestedSeal.id : null,
+          suggested_company_name: suggestedSeal ? suggestedSeal.company_name : null,
+          score: kind === "custom" ? 0.9 : 0.8,
+        });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => a.page - b.page || a.bbox[1] - b.bbox[1] || a.bbox[0] - b.bbox[0]);
+  return {
+    page_count: pdfDoc.numPages,
+    pages: pagesMeta,
+    detected_companies: discoveredCompanies,
+    candidates,
+  };
 }
 
 function updateControlEnablement() {
-  const hasDoc = Boolean(state.docId);
+  const hasDoc = Boolean(state.pdfDoc);
   els.btnServerPreview.disabled = !hasDoc;
   els.btnExportPdf.disabled = !hasDoc;
   els.btnRedetectCompany.disabled = !hasDoc;
@@ -301,7 +868,7 @@ function updateControlEnablement() {
 }
 
 async function runDetection(extraCompanies = []) {
-  if (!state.docId) return;
+  if (!state.pdfDoc) return null;
   const typedCompany = els.specifiedCompanyInput.value.trim();
   const targetCompanies = [...new Set([typedCompany, ...extraCompanies].filter(Boolean))];
   const keywords = els.customKeywordInput.value
@@ -310,20 +877,7 @@ async function runDetection(extraCompanies = []) {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const res = await fetch(`/api/pdfs/${state.docId}/detect`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      target_companies: targetCompanies,
-      keywords,
-      include_default_anchors: true,
-    }),
-  });
-  if (!res.ok) {
-    showToast("位置识别失败");
-    return null;
-  }
-  state.detection = await res.json();
+  state.detection = await detectPositionsInBrowser(state.pdfDoc, targetCompanies, keywords, true);
   renderDetectionPanel();
   renderCandidateOverlay();
   return state.detection;
@@ -450,7 +1004,9 @@ async function stampForSpecifiedCompany() {
   if (!det) return;
   const compactTarget = company.replace(/\s+/g, "");
   const matches = det.candidates.filter(
-    (c) => c.matched_text.replace(/\s+/g, "").includes(compactTarget) || compactTarget.includes(c.matched_text.replace(/\s+/g, ""))
+    (c) =>
+      c.matched_text.replace(/\s+/g, "").includes(compactTarget) ||
+      compactTarget.includes(c.matched_text.replace(/\s+/g, ""))
   );
   if (matches.length === 0) {
     showToast(`未在 PDF 中找到「${company}」`);
@@ -492,11 +1048,10 @@ async function autoPlaceAllMatched() {
   if (!state.detection) return;
   const cands = state.detection.candidates.filter((c) => c.suggested_seal_id);
   if (cands.length === 0) {
-    showToast("未自动匹配到已绑定的印章，请指定公司名称或手动点击盖章");
+    showToast("未自动匹配到已绑定的印章，请指定公司名称或直接拖拽印章到页面");
     return;
   }
   const align = els.placementAlignSelect.value || "center";
-  // Prefer company matches over anchor matches at the same spot
   const companyCands = cands.filter((c) => c.kind === "company");
   const chosen = companyCands.length > 0 ? companyCands : cands;
   let count = 0;
@@ -528,20 +1083,42 @@ async function autoPlaceAllMatched() {
 
 async function renderCurrentPage() {
   const meta = currentPageMeta();
-  if (!meta) return;
+  if (!meta || !state.pdfDoc) return;
   els.emptyDropzone.classList.add("hidden");
   els.pageStage.classList.remove("hidden");
 
   const scale = pxPerPt();
-  els.pageStage.style.width = `${meta.width_pt * scale}px`;
-  els.pageStage.style.height = `${meta.height_pt * scale}px`;
+  const stageW = meta.width_pt * scale;
+  const stageH = meta.height_pt * scale;
+  els.pageStage.style.width = `${stageW}px`;
+  els.pageStage.style.height = `${stageH}px`;
   els.pageIndicator.textContent = `第 ${state.currentPage} / ${state.detection.page_count} 页`;
-  els.pageImage.src = `/api/pdfs/${state.docId}/pages/${state.currentPage}?dpi=144`;
 
   updateControlEnablement();
   renderCandidateOverlay();
   renderWatermarkOverlay();
   renderStampOverlay();
+
+  if (state.renderTask) {
+    try {
+      state.renderTask.cancel();
+    } catch (_) {}
+  }
+  const page = await state.pdfDoc.getPage(state.currentPage);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const viewport = page.getViewport({ scale: scale * dpr });
+  els.pageCanvas.width = Math.round(viewport.width);
+  els.pageCanvas.height = Math.round(viewport.height);
+  const ctx = els.pageCanvas.getContext("2d");
+  const task = page.render({ canvasContext: ctx, viewport });
+  state.renderTask = task;
+  try {
+    await task.promise;
+  } catch (err) {
+    if (err?.name !== "RenderingCancelledException") {
+      console.error(err);
+    }
+  }
 }
 
 function renderCandidateOverlay() {
@@ -568,22 +1145,35 @@ function renderCandidateOverlay() {
   }
 }
 
-function pageMatchesSpec(pageNum, spec, pageCount) {
+function parsePageSpecList(spec, pageCount) {
+  if (pageCount <= 0) return [];
   const clean = (spec || "all").trim().toLowerCase();
-  if (!clean || clean === "all" || clean === "*") return true;
-  if (clean === "first") return pageNum === 1;
-  if (clean === "last") return pageNum === pageCount;
+  if (!clean || clean === "all" || clean === "*") {
+    return Array.from({ length: pageCount }, (_, i) => i + 1);
+  }
+  if (clean === "first") return [1];
+  if (clean === "last") return [pageCount];
+  const pages = new Set();
   for (const part of clean.split(",")) {
     const p = part.trim();
     if (!p) continue;
     if (p.includes("-")) {
       const [a, b] = p.split("-").map((n) => parseInt(n.trim(), 10));
-      if (!Number.isNaN(a) && !Number.isNaN(b) && pageNum >= Math.min(a, b) && pageNum <= Math.max(a, b)) return true;
-    } else if (parseInt(p, 10) === pageNum) {
-      return true;
+      if (!Number.isNaN(a) && !Number.isNaN(b)) {
+        const start = Math.max(1, Math.min(a, b));
+        const end = Math.min(pageCount, Math.max(a, b));
+        for (let k = start; k <= end; k += 1) pages.add(k);
+      }
+    } else {
+      const n = parseInt(p, 10);
+      if (!Number.isNaN(n) && n >= 1 && n <= pageCount) pages.add(n);
     }
   }
-  return false;
+  return Array.from(pages).sort((a, b) => a - b);
+}
+
+function pageMatchesSpec(pageNum, spec, pageCount) {
+  return parsePageSpecList(spec, pageCount).includes(pageNum);
 }
 
 function renderWatermarkOverlay() {
@@ -627,7 +1217,7 @@ function renderWatermarkOverlay() {
 }
 
 function addStampAt(seal, xPt, yPt) {
-  if (!seal || !state.docId) return null;
+  if (!seal || !state.pdfDoc) return null;
   const id = `st_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   state.stamps.push({
     id,
@@ -827,8 +1417,185 @@ function renderSelectedStampPanel() {
   });
 }
 
+// --- Client-Side PDF Export (pdf-lib) ---
+function viewportPtToPdfLib(page, xPt, yPt) {
+  const rot = ((page.getRotation().angle % 360) + 360) % 360;
+  const box = page.getCropBox();
+  if (rot === 90) {
+    return { pdfX: box.x + yPt, pdfY: box.y + xPt, rot };
+  }
+  if (rot === 180) {
+    return { pdfX: box.x + box.width - xPt, pdfY: box.y + yPt, rot };
+  }
+  if (rot === 270) {
+    return { pdfX: box.x + box.width - yPt, pdfY: box.y + box.height - xPt, rot };
+  }
+  return { pdfX: box.x + xPt, pdfY: box.y + box.height - yPt, rot };
+}
+
+async function createWatermarkPngBytes(widthPt, heightPt, wm) {
+  const scale = 2;
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(widthPt * scale));
+  canvas.height = Math.max(1, Math.round(heightPt * scale));
+  const ctx = canvas.getContext("2d");
+  ctx.scale(scale, scale);
+
+  ctx.globalAlpha = Math.max(0.02, Math.min(1, wm.opacity));
+  ctx.fillStyle = wm.color || "#64748B";
+  ctx.font = `500 ${wm.font_size}px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  const centers = [];
+  if (wm.mode === "center") {
+    centers.push([widthPt / 2, heightPt / 2]);
+  } else {
+    const sx = Math.max(80, wm.spacing_x);
+    const sy = Math.max(60, wm.spacing_y);
+    let row = 0;
+    for (let y = -sy * 0.2; y <= heightPt + sy * 0.5; y += sy) {
+      const xOffset = row % 2 === 1 ? sx / 2 : 0;
+      for (let x = -sx * 0.2 + xOffset; x <= widthPt + sx * 0.5; x += sx) {
+        centers.push([x, y]);
+      }
+      row += 1;
+    }
+  }
+
+  const rad = (wm.angle_deg * Math.PI) / 180;
+  for (const [cx, cy] of centers) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(rad);
+    ctx.fillText(wm.text.trim(), 0, 0);
+    ctx.restore();
+  }
+
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+async function buildSignedPdfBytes(targetPageOnly = null) {
+  const { PDFDocument, degrees } = window.PDFLib;
+  const pdfDoc = await PDFDocument.load(state.pdfBytes);
+  const pages = pdfDoc.getPages();
+  const pageCount = pages.length;
+
+  // Cache embedded PNGs per seal_id
+  const embeddedSeals = new Map();
+  const ensureEmbeddedSeal = async (sealId) => {
+    if (embeddedSeals.has(sealId)) return embeddedSeals.get(sealId);
+    const pngBytes = await getSealPngBytes(sealId);
+    const embedded = await pdfDoc.embedPng(pngBytes);
+    embeddedSeals.set(sealId, embedded);
+    return embedded;
+  };
+
+  // 1. Watermark
+  if (state.watermark.enabled && state.watermark.text.trim()) {
+    const wmPages = parsePageSpecList(state.watermark.pages, pageCount).filter(
+      (p) => targetPageOnly === null || p === targetPageOnly
+    );
+    const wmCache = new Map();
+    for (const pNum of wmPages) {
+      const page = pages[pNum - 1];
+      const meta = state.detection.pages[pNum - 1];
+      const key = `${meta.width_pt}x${meta.height_pt}`;
+      let wmImg = wmCache.get(key);
+      if (!wmImg) {
+        const wmBytes = await createWatermarkPngBytes(meta.width_pt, meta.height_pt, state.watermark);
+        wmImg = await pdfDoc.embedPng(wmBytes);
+        wmCache.set(key, wmImg);
+      }
+      const rot = ((page.getRotation().angle % 360) + 360) % 360;
+      const box = page.getCropBox();
+      const { pdfX, pdfY } = viewportPtToPdfLib(page, 0, meta.height_pt);
+      page.drawImage(wmImg, {
+        x: pdfX,
+        y: pdfY,
+        width: meta.width_pt,
+        height: meta.height_pt,
+        rotate: degrees(-rot),
+      });
+    }
+  }
+
+  // 2. Straddle stamp (骑缝章)
+  if (state.straddle.enabled && state.straddle.seal_id) {
+    const straddlePages = parsePageSpecList(state.straddle.pages, pageCount);
+    if (straddlePages.length >= 2) {
+      const sealImg = await getSealHtmlImage(state.straddle.seal_id);
+      const totalWpt = state.straddle.diameter_mm * MM_TO_PT;
+      const totalHpt = totalWpt * (sealImg.height / Math.max(1, sealImg.width));
+      const n = straddlePages.length;
+      const stripWpt = totalWpt / n;
+
+      for (let i = 0; i < n; i += 1) {
+        const pNum = straddlePages[i];
+        if (targetPageOnly !== null && pNum !== targetPageOnly) continue;
+        const sx0 = Math.round((i * sealImg.width) / n);
+        const sx1 = Math.max(sx0 + 1, Math.round(((i + 1) * sealImg.width) / n));
+        const sw = sx1 - sx0;
+        const stripCanvas = document.createElement("canvas");
+        stripCanvas.width = sw;
+        stripCanvas.height = sealImg.height;
+        const sctx = stripCanvas.getContext("2d");
+        sctx.drawImage(sealImg, sx0, 0, sw, sealImg.height, 0, 0, sw, sealImg.height);
+        const stripBlob = await new Promise((resolve) => stripCanvas.toBlob(resolve, "image/png"));
+        const stripImg = await pdfDoc.embedPng(new Uint8Array(await stripBlob.arrayBuffer()));
+
+        const page = pages[pNum - 1];
+        const meta = state.detection.pages[pNum - 1];
+        const cyTop = Math.max(totalHpt / 2, Math.min(meta.height_pt - totalHpt / 2, state.straddle.y_ratio * meta.height_pt));
+        const cxTop = state.straddle.edge === "left" ? stripWpt / 2 : meta.width_pt - stripWpt / 2;
+        const { pdfX, pdfY, rot } = viewportPtToPdfLib(page, cxTop, cyTop);
+        const rad = (-rot * Math.PI) / 180;
+        const dx = (stripWpt / 2) * Math.cos(rad) - (totalHpt / 2) * Math.sin(rad);
+        const dy = (stripWpt / 2) * Math.sin(rad) + (totalHpt / 2) * Math.cos(rad);
+        page.drawImage(stripImg, {
+          x: pdfX - dx,
+          y: pdfY - dy,
+          width: stripWpt,
+          height: totalHpt,
+          opacity: state.straddle.opacity,
+          rotate: degrees(-rot),
+        });
+      }
+    }
+  }
+
+  // 3. Placed stamps
+  const stampsToApply = targetPageOnly === null ? state.stamps : state.stamps.filter((s) => s.page === targetPageOnly);
+  for (const stamp of stampsToApply) {
+    if (stamp.page < 1 || stamp.page > pageCount) continue;
+    const embedded = await ensureEmbeddedSeal(stamp.seal_id);
+    const page = pages[stamp.page - 1];
+    const wPt = stamp.diameter_mm * MM_TO_PT;
+    const hPt = wPt * (embedded.height / Math.max(1, embedded.width));
+
+    const { pdfX, pdfY, rot } = viewportPtToPdfLib(page, stamp.x_pt, stamp.y_pt);
+    const ccwDeg = -stamp.rotation_deg - rot;
+    const rad = (ccwDeg * Math.PI) / 180;
+    const dx = (wPt / 2) * Math.cos(rad) - (hPt / 2) * Math.sin(rad);
+    const dy = (wPt / 2) * Math.sin(rad) + (hPt / 2) * Math.cos(rad);
+
+    page.drawImage(embedded, {
+      x: pdfX - dx,
+      y: pdfY - dy,
+      width: wPt,
+      height: hPt,
+      opacity: Math.max(0.05, Math.min(1, stamp.opacity)),
+      rotate: degrees(ccwDeg),
+    });
+  }
+
+  return await pdfDoc.save();
+}
+
+// --- Seal Add / Edit / Delete Modals ---
 function openAddSealModal() {
-  els.sealModalTitle.textContent = "上传新印章";
+  els.sealModalTitle.textContent = "上传印章 / 签名";
   els.editSealId.value = "";
   els.sealFileGroup.classList.remove("hidden");
   els.cleanBgGroup.classList.remove("hidden");
@@ -840,7 +1607,7 @@ function openAddSealModal() {
 }
 
 function openEditSealModal(seal) {
-  els.sealModalTitle.textContent = "编辑印章公司名称";
+  els.sealModalTitle.textContent = "编辑印章信息";
   els.editSealId.value = seal.id;
   els.sealFileGroup.classList.add("hidden");
   els.cleanBgGroup.classList.add("hidden");
@@ -855,21 +1622,14 @@ function openEditSealModal(seal) {
 async function deleteSeal(sealId) {
   const res = await fetch(`/api/seals/${sealId}`, { method: "DELETE" });
   if (res.ok) {
+    state.sealBytesCache.delete(sealId);
+    state.sealImageCache.delete(sealId);
     await fetchSeals();
     showToast("印章已删除");
   }
 }
 
-function buildExportPayload() {
-  return {
-    stamps: state.stamps,
-    watermark: state.watermark,
-    straddle: state.straddle,
-    output_filename: els.exportFilename.value.trim() || null,
-  };
-}
-
-// Event bindings
+// --- Event Bindings ---
 els.pdfFileInput.addEventListener("change", (e) => uploadPdfFile(e.target.files[0]));
 
 els.canvasViewport.addEventListener("dragover", (e) => {
@@ -893,7 +1653,7 @@ els.canvasViewport.addEventListener("drop", (e) => {
 
 els.pageStage.addEventListener("dragover", (e) => {
   const sealId = state.draggingSealId || e.dataTransfer?.getData("application/x-seal-id");
-  if (!sealId || !state.docId) return;
+  if (!sealId || !state.pdfDoc) return;
   e.preventDefault();
   if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
   const seal = getSeal(sealId);
@@ -926,7 +1686,7 @@ els.pageStage.addEventListener("dragleave", (e) => {
 
 els.pageStage.addEventListener("drop", (e) => {
   const sealId = state.draggingSealId || e.dataTransfer?.getData("application/x-seal-id");
-  if (!sealId || !state.docId) return;
+  if (!sealId || !state.pdfDoc) return;
   e.preventDefault();
   e.stopPropagation();
   els.dragGhost.classList.add("hidden");
@@ -972,7 +1732,7 @@ els.zoomSelect.addEventListener("change", (e) => {
 });
 
 els.pageStage.addEventListener("click", (e) => {
-  if (!state.clickToStamp || !state.docId) return;
+  if (!state.clickToStamp || !state.pdfDoc) return;
   const seal = getSeal(state.activeSealId);
   if (!seal) {
     showToast("请先选择一个印章");
@@ -1096,7 +1856,7 @@ els.sealForm.addEventListener("submit", async (e) => {
     if (res.ok) {
       els.sealModal.classList.add("hidden");
       await fetchSeals();
-      if (state.docId) await runDetection();
+      if (state.pdfDoc) await runDetection();
       showToast("印章信息已更新");
     }
     return;
@@ -1104,13 +1864,24 @@ els.sealForm.addEventListener("submit", async (e) => {
 
   const file = els.sealFileInput.files[0];
   if (!file) return;
+  showToast("正在本地抠图压缩并上传...");
+  let uploadFile = file;
+  let serverClean = els.sealCleanBgInput.checked;
+  try {
+    const processedBlob = await preprocessSealUpload(file, els.sealCleanBgInput.checked);
+    uploadFile = new File([processedBlob], file.name.replace(/\.[^.]+$/, "") + ".png", { type: "image/png" });
+    serverClean = false;
+  } catch (err) {
+    console.warn("Client preprocessing fallback:", err);
+  }
+
   const form = new FormData();
-  form.append("file", file);
+  form.append("file", uploadFile);
   form.append("name", els.sealNameInput.value.trim());
   form.append("company_name", els.sealCompanyInput.value.trim());
   form.append("aliases", els.sealAliasesInput.value.trim());
   form.append("default_diameter_mm", els.sealDiameterInput.value || "42");
-  form.append("clean_background", String(els.sealCleanBgInput.checked));
+  form.append("clean_background", String(serverClean));
 
   const res = await fetch("/api/seals", { method: "POST", body: form });
   if (!res.ok) {
@@ -1122,54 +1893,52 @@ els.sealForm.addEventListener("submit", async (e) => {
   state.activeSealId = created.id;
   els.sealModal.classList.add("hidden");
   await fetchSeals();
-  if (state.docId) await runDetection();
+  if (state.pdfDoc) await runDetection();
   showToast(`已添加印章：${created.name}`);
 });
 
-// Server preview & export
+// Local Export Preview & Export
 els.btnServerPreview.addEventListener("click", async () => {
-  if (!state.docId) return;
-  showToast("正在生成后端渲染效果...");
-  const res = await fetch(`/api/pdfs/${state.docId}/preview-page/${state.currentPage}?dpi=144`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(buildExportPayload()),
-  });
-  if (!res.ok) {
-    showToast("预览生成失败");
-    return;
+  if (!state.pdfDoc) return;
+  try {
+    showToast("正在生成本地效果预览...");
+    const outBytes = await buildSignedPdfBytes(state.currentPage);
+    const previewDoc = await window.pdfjsLib.getDocument({ data: outBytes }).promise;
+    const page = await previewDoc.getPage(state.currentPage);
+    const viewport = page.getViewport({ scale: 1.8 });
+    els.serverPreviewCanvas.width = Math.round(viewport.width);
+    els.serverPreviewCanvas.height = Math.round(viewport.height);
+    await page.render({ canvasContext: els.serverPreviewCanvas.getContext("2d"), viewport }).promise;
+    els.previewModal.classList.remove("hidden");
+  } catch (err) {
+    console.error(err);
+    showToast(`预览失败: ${err.message || err}`);
   }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  els.serverPreviewImg.src = url;
-  els.previewModal.classList.remove("hidden");
 });
 els.btnClosePreviewModal.addEventListener("click", () => els.previewModal.classList.add("hidden"));
 
 els.btnExportPdf.addEventListener("click", async () => {
-  if (!state.docId) return;
-  showToast("正在导出签章 PDF...");
-  const res = await fetch(`/api/pdfs/${state.docId}/export`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(buildExportPayload()),
-  });
-  if (!res.ok) {
-    showToast("导出失败");
-    return;
+  if (!state.pdfDoc) return;
+  try {
+    showToast("正在本地合成并导出 PDF...");
+    const outBytes = await buildSignedPdfBytes(null);
+    const blob = new Blob([outBytes], { type: "application/pdf" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = els.exportFilename.value.trim() || "document_signed.pdf";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast("导出成功！");
+  } catch (err) {
+    console.error(err);
+    showToast(`导出失败: ${err.message || err}`);
   }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = els.exportFilename.value.trim() || "document_signed.pdf";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-  showToast("导出成功！");
 });
 
+// --- Auth Gate ---
 function showLoginGate(errorMsg = "") {
   els.loginOverlay.classList.remove("hidden");
   if (errorMsg) {
@@ -1208,7 +1977,11 @@ els.loginForm.addEventListener("submit", async (e) => {
 els.btnLogout.addEventListener("click", async () => {
   await fetch("/api/auth/logout", { method: "POST" });
   state.seals = [];
+  state.sealBytesCache.clear();
+  state.sealImageCache.clear();
   state.docId = null;
+  state.pdfDoc = null;
+  state.pdfBytes = null;
   state.stamps = [];
   renderSeals();
   showLoginGate();
