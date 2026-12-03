@@ -52,6 +52,7 @@ const LEADING_ROLE_PREFIX_RE =
 const state = {
   seals: [],
   sealBytesCache: new Map(),
+  sealUrlCache: new Map(),
   sealImageCache: new Map(),
   activeSealId: null,
   docId: null,
@@ -194,14 +195,100 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
-// --- Seal Library & Client-side Image Preprocessing ---
-async function fetchSeals() {
-  const res = await fetch("/api/seals");
-  if (res.status === 401) {
-    showLoginGate("登录已失效，请重新输入访问密码");
-    return;
+// --- Local Browser Seal Store (IndexedDB) & Image Preprocessing ---
+const SEAL_DB_NAME = "pdf-seal-local";
+const SEAL_STORE_NAME = "seals";
+const SEED_FLAG_KEY = "pdf_seal_seeded_v1";
+
+function openSealDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SEAL_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(SEAL_STORE_NAME)) {
+        db.createObjectStore(SEAL_STORE_NAME, { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGetAllSeals() {
+  const db = await openSealDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SEAL_STORE_NAME, "readonly");
+    const req = tx.objectStore(SEAL_STORE_NAME).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPutSeal(record) {
+  const db = await openSealDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SEAL_STORE_NAME, "readwrite");
+    tx.objectStore(SEAL_STORE_NAME).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbDeleteSeal(sealId) {
+  const db = await openSealDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SEAL_STORE_NAME, "readwrite");
+    tx.objectStore(SEAL_STORE_NAME).delete(sealId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function cacheSealAssets(seal) {
+  const bytes = seal.png_bytes instanceof Uint8Array ? seal.png_bytes : new Uint8Array(seal.png_bytes);
+  state.sealBytesCache.set(seal.id, bytes);
+  if (!state.sealUrlCache.has(seal.id)) {
+    const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+    state.sealUrlCache.set(seal.id, url);
   }
-  state.seals = await res.json();
+}
+
+function getSealUrl(sealId) {
+  return state.sealUrlCache.get(sealId) || "";
+}
+
+async function fetchSeals() {
+  let records = await idbGetAllSeals();
+  if (records.length === 0 && localStorage.getItem(SEED_FLAG_KEY) !== "1") {
+    try {
+      const res = await fetch("/demo_seal.png");
+      if (res.ok) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        const bmp = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+        const demoRecord = {
+          id: "demo_seal",
+          name: "示例公章",
+          company_name: "示例信息科技有限公司",
+          aliases: ["示例信息科技", "示例科技", "DEMO-00000001"],
+          default_diameter_mm: 42.0,
+          image_width: bmp.width,
+          image_height: bmp.height,
+          png_bytes: bytes,
+        };
+        bmp.close();
+        await idbPutSeal(demoRecord);
+        localStorage.setItem(SEED_FLAG_KEY, "1");
+        records = [demoRecord];
+      }
+    } catch (err) {
+      console.warn("Seed demo seal skipped:", err);
+    }
+  }
+
+  state.seals = records;
+  for (const seal of state.seals) {
+    cacheSealAssets(seal);
+  }
   if (!state.activeSealId || !state.seals.some((s) => s.id === state.activeSealId)) {
     state.activeSealId = state.seals[0]?.id || null;
   }
@@ -216,24 +303,20 @@ async function getSealPngBytes(sealId) {
   if (state.sealBytesCache.has(sealId)) {
     return state.sealBytesCache.get(sealId);
   }
-  const res = await fetch(`/api/seals/${sealId}/image`);
-  if (res.status === 401) {
-    showLoginGate("登录已失效，请重新输入访问密码");
-    throw new Error("未登录");
+  const seal = getSeal(sealId);
+  if (seal && seal.png_bytes) {
+    cacheSealAssets(seal);
+    return state.sealBytesCache.get(sealId);
   }
-  if (!res.ok) throw new Error(`加载印章失败 (${sealId})`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  state.sealBytesCache.set(sealId, bytes);
-  return bytes;
+  throw new Error(`未找到印章 (${sealId})`);
 }
 
 async function getSealHtmlImage(sealId) {
   if (state.sealImageCache.has(sealId)) {
     return state.sealImageCache.get(sealId);
   }
-  const bytes = await getSealPngBytes(sealId);
-  const blob = new Blob([bytes], { type: "image/png" });
-  const url = URL.createObjectURL(blob);
+  await getSealPngBytes(sealId);
+  const url = getSealUrl(sealId);
   const img = await new Promise((resolve, reject) => {
     const im = new Image();
     im.onload = () => resolve(im);
@@ -416,7 +499,7 @@ function renderSeals() {
     card.draggable = true;
     card.title = "按住拖拽到右侧 PDF 页面，或双击放到页面中央";
     card.innerHTML = `
-      <img class="seal-thumb" src="/api/seals/${seal.id}/image" alt="${escapeHtml(seal.name)}" draggable="false" />
+      <img class="seal-thumb" src="${getSealUrl(seal.id)}" alt="${escapeHtml(seal.name)}" draggable="false" />
       <div class="seal-meta">
         <div class="seal-name">${escapeHtml(seal.name)}</div>
         <div class="seal-company" title="${escapeHtml(seal.company_name || "")}">
@@ -1259,7 +1342,7 @@ function renderStampOverlay() {
     el.style.opacity = String(stamp.opacity);
     el.style.transform = `translate(-50%, -50%) rotate(${stamp.rotation_deg}deg)`;
     el.innerHTML = `
-      <img src="/api/seals/${seal.id}/image" alt="${escapeHtml(seal.name)}" draggable="false" />
+      <img src="${getSealUrl(seal.id)}" alt="${escapeHtml(seal.name)}" draggable="false" />
       <button type="button" class="stamp-delete-btn" title="删除">×</button>
       <div class="stamp-resize-handle" title="拖拽缩放大小"></div>
     `;
@@ -1620,13 +1703,15 @@ function openEditSealModal(seal) {
 }
 
 async function deleteSeal(sealId) {
-  const res = await fetch(`/api/seals/${sealId}`, { method: "DELETE" });
-  if (res.ok) {
-    state.sealBytesCache.delete(sealId);
-    state.sealImageCache.delete(sealId);
-    await fetchSeals();
-    showToast("印章已删除");
-  }
+  await idbDeleteSeal(sealId);
+  localStorage.setItem(SEED_FLAG_KEY, "1");
+  const oldUrl = state.sealUrlCache.get(sealId);
+  if (oldUrl) URL.revokeObjectURL(oldUrl);
+  state.sealUrlCache.delete(sealId);
+  state.sealBytesCache.delete(sealId);
+  state.sealImageCache.delete(sealId);
+  await fetchSeals();
+  showToast("印章已删除");
 }
 
 // --- Event Bindings ---
@@ -1669,7 +1754,7 @@ els.pageStage.addEventListener("dragover", (e) => {
 
   if (els.dragGhost.dataset.sealId !== seal.id) {
     els.dragGhost.dataset.sealId = seal.id;
-    els.dragGhost.innerHTML = `<img src="/api/seals/${seal.id}/image" alt="" />`;
+    els.dragGhost.innerHTML = `<img src="${getSealUrl(seal.id)}" alt="" />`;
   }
   els.dragGhost.style.left = `${leftPx}px`;
   els.dragGhost.style.top = `${topPx}px`;
@@ -1838,63 +1923,63 @@ els.sealForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const editId = els.editSealId.value;
   if (editId) {
+    const existing = state.seals.find((s) => s.id === editId);
+    if (!existing) return;
     const aliases = els.sealAliasesInput.value
       .replaceAll("，", ",")
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const res = await fetch(`/api/seals/${editId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: els.sealNameInput.value.trim(),
-        company_name: els.sealCompanyInput.value.trim(),
-        aliases,
-        default_diameter_mm: Number(els.sealDiameterInput.value) || 42,
-      }),
-    });
-    if (res.ok) {
-      els.sealModal.classList.add("hidden");
-      await fetchSeals();
-      if (state.pdfDoc) await runDetection();
-      showToast("印章信息已更新");
-    }
+    const updated = {
+      ...existing,
+      name: els.sealNameInput.value.trim() || existing.name,
+      company_name: els.sealCompanyInput.value.trim(),
+      aliases,
+      default_diameter_mm: Number(els.sealDiameterInput.value) || 42,
+    };
+    await idbPutSeal(updated);
+    els.sealModal.classList.add("hidden");
+    await fetchSeals();
+    if (state.pdfDoc) await runDetection();
+    showToast("印章信息已更新");
     return;
   }
 
   const file = els.sealFileInput.files[0];
   if (!file) return;
-  showToast("正在本地抠图压缩并上传...");
-  let uploadFile = file;
-  let serverClean = els.sealCleanBgInput.checked;
+  showToast("正在本地抠图并保存...");
   try {
     const processedBlob = await preprocessSealUpload(file, els.sealCleanBgInput.checked);
-    uploadFile = new File([processedBlob], file.name.replace(/\.[^.]+$/, "") + ".png", { type: "image/png" });
-    serverClean = false;
+    const bytes = new Uint8Array(await processedBlob.arrayBuffer());
+    const bmp = await createImageBitmap(processedBlob);
+    const id = `seal_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const aliases = els.sealAliasesInput.value
+      .replaceAll("，", ",")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const record = {
+      id,
+      name: els.sealNameInput.value.trim() || file.name.replace(/\.[^.]+$/, ""),
+      company_name: els.sealCompanyInput.value.trim(),
+      aliases,
+      default_diameter_mm: Number(els.sealDiameterInput.value) || 42,
+      image_width: bmp.width,
+      image_height: bmp.height,
+      png_bytes: bytes,
+    };
+    bmp.close();
+    await idbPutSeal(record);
+    localStorage.setItem(SEED_FLAG_KEY, "1");
+    state.activeSealId = record.id;
+    els.sealModal.classList.add("hidden");
+    await fetchSeals();
+    if (state.pdfDoc) await runDetection();
+    showToast(`已保存到本机浏览器：${record.name}`);
   } catch (err) {
-    console.warn("Client preprocessing fallback:", err);
+    console.error(err);
+    showToast(`处理印章失败: ${err.message || err}`);
   }
-
-  const form = new FormData();
-  form.append("file", uploadFile);
-  form.append("name", els.sealNameInput.value.trim());
-  form.append("company_name", els.sealCompanyInput.value.trim());
-  form.append("aliases", els.sealAliasesInput.value.trim());
-  form.append("default_diameter_mm", els.sealDiameterInput.value || "42");
-  form.append("clean_background", String(serverClean));
-
-  const res = await fetch("/api/seals", { method: "POST", body: form });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    showToast(err.detail || "上传印章失败");
-    return;
-  }
-  const created = await res.json();
-  state.activeSealId = created.id;
-  els.sealModal.classList.add("hidden");
-  await fetchSeals();
-  if (state.pdfDoc) await runDetection();
-  showToast(`已添加印章：${created.name}`);
 });
 
 // Local Export Preview & Export
@@ -1988,14 +2073,20 @@ els.btnLogout.addEventListener("click", async () => {
 });
 
 async function bootstrap() {
-  const res = await fetch("/api/auth/status");
-  const auth = await res.json();
-  if (auth.auth_enabled) {
-    els.btnLogout.classList.toggle("hidden", !auth.authenticated);
-    if (!auth.authenticated) {
-      showLoginGate();
-      return;
+  try {
+    const res = await fetch("/api/auth/status");
+    if (res.ok) {
+      const auth = await res.json();
+      if (auth.auth_enabled) {
+        els.btnLogout.classList.toggle("hidden", !auth.authenticated);
+        if (!auth.authenticated) {
+          showLoginGate();
+          return;
+        }
+      }
     }
+  } catch (_) {
+    // Pure static CDN hosting without backend auth endpoint
   }
   await fetchSeals();
 }

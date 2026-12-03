@@ -4,12 +4,13 @@
 
 ## 功能特性
 
-- **印章与签名库**：默认内置虚构演示印章 `示例公章`（`示例信息科技有限公司`），支持网页端/CLI 上传自定义 PNG/JPG 印章或手写签名（自动去白底并紧贴裁剪透明边距）。
+- **纯浏览器本地运行（Web UI）**：PDF 解析、渲染、文字识别、印章抠图与导出全部在浏览器本地完成；用户上传的印章/签名保存在本机浏览器 `IndexedDB` 中，不上传服务器，服务端仅做静态资源分发。
+- **内置演示章 + 自定义上传**：默认自带虚构演示印章 `示例公章`（`示例信息科技有限公司`），上传自定义 PNG/JPG 印章或手写签名时自动在本地去白底/去灰纸底并紧贴裁剪透明边距。
 - **直观拖拽签章**：支持从左侧印章库直接拖拽公章/签名到右侧 PDF 页面任意位置，支持画布上直接拖拽移动与右下角手柄缩放大小。
 - **公司名称与签章位置识别（可选）**：
   - 自动发现 PDF 中的公司名称及常见签章锚点（`甲方（盖章）`、`签字处`、`公章` 等），也支持在界面/命令行手动指定公司名称重新查找。
-- **骑缝章与中文 PDF 水印**：支持跨页骑缝章、全页平铺/居中中文水印（字号、角度、透明度、颜色、指定页码），导出时自动子集化字体。
-- **访问密码保护**：支持通过 `PDF_SEAL_PASSWORD` 或 `--password` 开启全站密码锁屏与接口鉴权。
+- **骑缝章与中文 PDF 水印**：支持跨页骑缝章、全页平铺/居中中文水印（字号、角度、透明度、颜色、指定页码）。
+- **命令行 & 静态/k3s 部署**：同时保留 Python CLI 自动化能力，网页端可直接作为无状态静态服务部署到 k3s / Cloudflare Tunnel（无需 PVC、无需密码 Secret）。
 
 ## 安装与运行
 
@@ -52,15 +53,9 @@ cd /Volumes/Extended/workspace/pdf-seal
 
 ### Docker / k3s 部署（edge-production）
 
-镜像由 GitHub Actions 自动构建并推送到 `ghcr.io/wyh/pdf-seal`，集群侧使用 Kustomize 部署并通过 Cloudflare Tunnel 接入（不配置 Ingress）：
+镜像由 GitHub Actions 自动构建并推送到 `ghcr.io/wyh/pdf-seal`，集群侧使用 Kustomize 一键部署并通过 Cloudflare Tunnel 接入（无状态、无需 PVC、无需 Secret）：
 
 ```bash
-# 1. 创建访问密码 Secret（namespace: ivy）
-kubectl create secret generic pdf-seal-secret \
-  -n ivy \
-  --from-literal=PDF_SEAL_PASSWORD='your-strong-password'
-
-# 2. 部署到 edge-production
 kubectl apply -k .k8s/overlays/edge-production
 ```
 

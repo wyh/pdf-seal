@@ -34,6 +34,7 @@ spec:
                 secretKeyRef:
                   name: pdf-seal-secret
                   key: PDF_SEAL_PASSWORD
+                  optional: true
           startupProbe:
             httpGet:
               path: /api/health
