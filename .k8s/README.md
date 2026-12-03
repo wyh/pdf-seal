@@ -11,7 +11,7 @@ kubectl apply -k .k8s/overlays/edge-production
 kubectl rollout status deployment/pdf-seal -n ivy
 ```
 
-> 可选：如果希望给站点增加一层访问密码，再按需创建 `pdf-seal-secret`（见 [secret.example.yaml](secret.example.yaml)），无需密码则可直接忽略。
+> 若之前创建过 `pdf-seal-secret` 且不再需要密码，可执行 `kubectl delete secret pdf-seal-secret -n ivy` 清理。
 
 ## 配置 Cloudflare Tunnel
 
