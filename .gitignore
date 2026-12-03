@@ -225,3 +225,6 @@ __marimo__/
 # Runtime seal storage & macOS metadata
 data/
 .DS_Store
+.k8s/overlays/*/secret.yaml
+.k8s/overlays/*/secrets.env
+!.k8s/overlays/*/secret.example.yaml

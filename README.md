@@ -50,10 +50,18 @@ cd /Volumes/Extended/workspace/pdf-seal
   -o contract_signed.pdf
 ```
 
-### Docker / k3s 部署
+### Docker / k3s 部署（edge-production）
+
+镜像由 GitHub Actions 自动构建并推送到 `ghcr.io/wyh/pdf-seal`，集群侧使用 Kustomize 部署并通过 Cloudflare Tunnel 接入（不配置 Ingress）：
 
 ```bash
-docker build -t pdf-seal:latest .
-# 修改 deploy/k3s.yaml 中的 PDF_SEAL_PASSWORD 与 Ingress host 后：
-kubectl apply -f deploy/k3s.yaml
+# 1. 创建访问密码 Secret（namespace: ivy）
+kubectl create secret generic pdf-seal-secret \
+  -n ivy \
+  --from-literal=PDF_SEAL_PASSWORD='your-strong-password'
+
+# 2. 部署到 edge-production
+kubectl apply -k .k8s/overlays/edge-production
 ```
+
+详细说明见 [.k8s/README.md](.k8s/README.md)。

@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+LABEL org.opencontainers.image.source="https://github.com/wyh/pdf-seal" \
+      org.opencontainers.image.description="PDF electronic seal, signature drag-and-drop, and Chinese watermark tool"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \

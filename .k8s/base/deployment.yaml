@@ -1,12 +1,3 @@
-apiVersion: v1
-kind: Secret
-metadata:
-  name: pdf-seal-secret
-type: Opaque
-stringData:
-  # 部署前请修改为强密码
-  PDF_SEAL_PASSWORD: "change-me-strong-password"
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,8 +5,10 @@ metadata:
   labels:
     app: pdf-seal
 spec:
-  # 会话 PDF 缓存保存在进程内存中，请保持单副本
+  # 上传后的 PDF 会话缓存在进程内存中，请保持单副本
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: pdf-seal
@@ -24,30 +17,43 @@ spec:
       labels:
         app: pdf-seal
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: pdf-seal
-          image: pdf-seal:latest
-          imagePullPolicy: IfNotPresent
+          image: ghcr.io/wyh/pdf-seal:latest
+          imagePullPolicy: Always
           ports:
-            - containerPort: 8765
+            - name: http
+              containerPort: 8765
+              protocol: TCP
           env:
+            - name: PDF_SEAL_DIR
+              value: /app/data/seals
             - name: PDF_SEAL_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: pdf-seal-secret
                   key: PDF_SEAL_PASSWORD
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
           readinessProbe:
             httpGet:
               path: /api/health
-              port: 8765
+              port: http
             initialDelaySeconds: 3
             periodSeconds: 10
+            timeoutSeconds: 3
           livenessProbe:
             httpGet:
               path: /api/health
-              port: 8765
+              port: http
             initialDelaySeconds: 10
             periodSeconds: 20
+            timeoutSeconds: 3
           resources:
             requests:
               cpu: 100m
@@ -55,32 +61,3 @@ spec:
             limits:
               cpu: "1"
               memory: 1536Mi
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: pdf-seal
-spec:
-  selector:
-    app: pdf-seal
-  ports:
-    - name: http
-      port: 80
-      targetPort: 8765
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: pdf-seal
-spec:
-  rules:
-    - host: seal.example.com
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: pdf-seal
-                port:
-                  number: 80
