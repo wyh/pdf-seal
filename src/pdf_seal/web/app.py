@@ -109,13 +109,18 @@ def create_app(seal_store: SealStore | None = None, access_password: str | None 
         return _verify_session_cookie(request.cookies.get(SESSION_COOKIE_NAME))
 
     @app.middleware("http")
-    async def auth_middleware(request: Request, call_next):
+    async def auth_and_cache_middleware(request: Request, call_next):
         path = request.url.path
         if auth_enabled and path.startswith("/api/"):
             public_api = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
             if path not in public_api and not _is_authenticated(request):
                 return JSONResponse(status_code=401, content={"detail": "未登录或访问密码无效"})
-        return await call_next(request)
+        response = await call_next(request)
+        if path in ("/", "/index.html", "/app.js", "/styles.css"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        elif path.startswith("/vendor/"):
+            response.headers["Cache-Control"] = "public, max-age=604800, immutable"
+        return response
 
     def get_doc(doc_id: str) -> _StoredPdf:
         item = docs_cache.get(doc_id)

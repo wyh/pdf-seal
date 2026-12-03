@@ -1974,8 +1974,10 @@ els.sealForm.addEventListener("submit", async (e) => {
     state.activeSealId = record.id;
     els.sealModal.classList.add("hidden");
     await fetchSeals();
-    if (state.pdfDoc) await runDetection();
     showToast(`已保存到本机浏览器：${record.name}`);
+    if (state.pdfDoc) {
+      runDetection().catch((err) => console.warn(err));
+    }
   } catch (err) {
     console.error(err);
     showToast(`处理印章失败: ${err.message || err}`);
