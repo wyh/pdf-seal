@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF 电子签章与水印工作台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">章</span>
+      <div>
+        <h1>PDF 电子签章与水印工作台</h1>
+        <p class="subtitle">公司名称智能识别 · 签章位置定位 · 骑缝章 · 中文平铺水印</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <label class="btn btn-secondary file-btn">
+        <input id="pdfFileInput" type="file" accept="application/pdf,.pdf" hidden />
+        上传 PDF 文件
+      </label>
+      <button id="btnServerPreview" class="btn btn-secondary" disabled title="使用后端 PyMuPDF 渲染当前页最终效果">
+        渲染效果预览
+      </button>
+      <button id="btnExportPdf" class="btn btn-primary" disabled>
+        导出签章 PDF
+      </button>
+      <button id="btnLogout" class="btn btn-ghost btn-sm hidden" title="退出登录并锁定工作台">
+        退出
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Seals & Company Detection -->
+    <aside class="sidebar sidebar-left">
+      <section class="panel">
+        <div class="panel-header">
+          <h2>1. 印章与签名库</h2>
+          <button id="btnOpenAddSeal" class="btn btn-xs btn-secondary">+ 上传</button>
+        </div>
+        <div class="drag-tip">按住印章或签名，直接拖到右侧 PDF 页面任意位置即可</div>
+        <div id="sealList" class="seal-list"></div>
+      </section>
+
+      <details class="panel panel-collapsible">
+        <summary class="panel-header panel-summary">
+          <h2>2. 自动识别与指定公司（可选）</h2>
+          <span class="summary-hint">展开</span>
+        </summary>
+
+        <div class="field-group">
+          <label class="field-label">自动识别到的公司</label>
+          <div id="detectedCompanyChips" class="chip-list muted-empty">请先上传 PDF 文件</div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="specifiedCompanyInput">指定公司名称（可编辑或补充）</label>
+          <input
+            id="specifiedCompanyInput"
+            type="text"
+            class="input"
+            placeholder="例如：示例信息科技有限公司"
+          />
+          <div class="inline-row mt-6">
+            <select id="specifiedSealSelect" class="input" title="为指定公司选择对应印章"></select>
+            <select id="placementAlignSelect" class="input input-sm" title="相对命中文本的盖章对齐方式">
+              <option value="center">覆盖文字</option>
+              <option value="right">文字右侧</option>
+              <option value="below">文字下方</option>
+              <option value="above">文字上方</option>
+            </select>
+          </div>
+          <div class="inline-row mt-6">
+            <button id="btnRedetectCompany" class="btn btn-secondary btn-sm flex-1" disabled>
+              查找指定公司
+            </button>
+            <button id="btnStampSpecifiedCompany" class="btn btn-primary btn-sm flex-1" disabled>
+              定位并盖章
+            </button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="customKeywordInput">签章锚点关键词（逗号分隔）</label>
+          <div class="inline-row">
+            <input
+              id="customKeywordInput"
+              type="text"
+              class="input"
+              placeholder="如：甲方盖章, 签章处"
+            />
+            <button id="btnRedetectAll" class="btn btn-secondary btn-sm" disabled>扫描</button>
+          </div>
+        </div>
+
+        <div class="inline-row mb-8">
+          <button id="btnAutoPlaceAll" class="btn btn-accent btn-sm flex-1" disabled>
+            一键自动匹配盖章
+          </button>
+          <button id="btnClearStamps" class="btn btn-ghost btn-sm" disabled>清空签章</button>
+        </div>
+
+        <div class="field-label">识别到的候选位置 (<span id="candidateCount">0</span>)</div>
+        <div id="candidateList" class="candidate-list muted-empty">暂无候选位置</div>
+      </details>
+    </aside>
+
+    <!-- Center: Interactive PDF Canvas -->
+    <section class="canvas-area">
+      <div class="canvas-toolbar">
+        <div class="toolbar-group">
+          <button id="btnPrevPage" class="btn btn-xs btn-secondary" disabled>上一页</button>
+          <span id="pageIndicator" class="page-indicator">未加载 PDF</span>
+          <button id="btnNextPage" class="btn btn-xs btn-secondary" disabled>下一页</button>
+        </div>
+        <div class="toolbar-group">
+          <label class="toggle-chip">
+            <input id="chkShowCandidates" type="checkbox" />
+            <span>显示识别框</span>
+          </label>
+          <label class="toggle-chip">
+            <input id="chkClickToStamp" type="checkbox" />
+            <span>点击页面直接盖章</span>
+          </label>
+          <select id="zoomSelect" class="input input-xs">
+            <option value="0.75">75%</option>
+            <option value="1" selected>100%</option>
+            <option value="1.25">125%</option>
+            <option value="1.5">150%</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="canvasViewport" class="canvas-viewport">
+        <div id="emptyDropzone" class="empty-dropzone">
+          <div class="drop-icon">PDF</div>
+          <h3>拖拽 PDF 文件到此处，或点击右上角「上传 PDF 文件」</h3>
+          <p>上传后将自动识别 PDF 中的公司名称与签章位置，支持自由指定公司、拖动微调及添加中文水印。</p>
+        </div>
+
+        <div id="pageStage" class="page-stage hidden">
+          <img id="pageImage" class="page-image" alt="PDF Page" draggable="false" />
+          <div id="watermarkOverlay" class="watermark-overlay"></div>
+          <div id="candidateOverlay" class="candidate-overlay"></div>
+          <div id="stampOverlay" class="stamp-overlay"></div>
+          <div id="dragGhost" class="drag-ghost hidden"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Sidebar: Stamp Properties, Straddle, Watermark, Export -->
+    <aside class="sidebar sidebar-right">
+      <section class="panel">
+        <div class="panel-header">
+          <h2>3. 已放置印章 (<span id="placedCount">0</span>)</h2>
+        </div>
+        <div id="selectedStampPanel" class="muted-empty">
+          在画布上点击已有印章可调节大小、透明度和角度，或直接拖拽移动位置。
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>4. 骑缝章（跨页）</h2>
+          <label class="switch">
+            <input id="straddleEnabled" type="checkbox" />
+            <span>启用</span>
+          </label>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="straddleSealSelect">印章</label>
+          <select id="straddleSealSelect" class="input"></select>
+        </div>
+        <div class="inline-row">
+          <div class="field-group flex-1">
+            <label class="field-label" for="straddleEdge">位置边缘</label>
+            <select id="straddleEdge" class="input">
+              <option value="right">右侧边缘</option>
+              <option value="left">左侧边缘</option>
+            </select>
+          </div>
+          <div class="field-group flex-1">
+            <label class="field-label" for="straddleDiameter">直径 (mm)</label>
+            <input id="straddleDiameter" type="number" class="input" value="42" min="15" max="80" />
+          </div>
+        </div>
+        <div class="field-group">
+          <label class="field-label">纵向位置：<span id="straddleYVal">55%</span></label>
+          <input id="straddleYRatio" type="range" min="15" max="85" value="55" />
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>5. PDF 水印设置</h2>
+          <label class="switch">
+            <input id="wmEnabled" type="checkbox" />
+            <span>启用</span>
+          </label>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="wmText">水印文字</label>
+          <input id="wmText" type="text" class="input" value="内部资料 严禁外传" placeholder="输入中文或英文水印内容" />
+          <div class="preset-row mt-6">
+            <button type="button" class="preset-btn" data-wm="内部资料 严禁外传">内部资料</button>
+            <button type="button" class="preset-btn" data-wm="仅供签约存档使用">签约专用</button>
+            <button type="button" class="preset-btn" data-wm="机密文件 请勿复印">机密文件</button>
+          </div>
+        </div>
+        <div class="inline-row">
+          <div class="field-group flex-1">
+            <label class="field-label" for="wmMode">排布模式</label>
+            <select id="wmMode" class="input">
+              <option value="tiled">全页平铺</option>
+              <option value="center">单行居中</option>
+            </select>
+          </div>
+          <div class="field-group flex-1">
+            <label class="field-label" for="wmPages">应用页码</label>
+            <input id="wmPages" type="text" class="input" value="all" placeholder="all 或 1,3-5" />
+          </div>
+        </div>
+        <div class="inline-row">
+          <div class="field-group flex-1">
+            <label class="field-label" for="wmFontSize">字号 (pt)</label>
+            <input id="wmFontSize" type="number" class="input" value="28" min="10" max="120" />
+          </div>
+          <div class="field-group flex-1">
+            <label class="field-label" for="wmColor">颜色</label>
+            <input id="wmColor" type="color" class="input input-color" value="#64748B" />
+          </div>
+        </div>
+        <div class="field-group">
+          <label class="field-label">旋转角度：<span id="wmAngleVal">-30°</span></label>
+          <input id="wmAngle" type="range" min="-60" max="60" value="-30" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">不透明度：<span id="wmOpacityVal">14%</span></label>
+          <input id="wmOpacity" type="range" min="3" max="60" value="14" />
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>6. 导出设置</h2>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="exportFilename">导出文件名</label>
+          <input id="exportFilename" type="text" class="input" placeholder="document_signed.pdf" />
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- Modal: Add / Edit Seal -->
+  <div id="sealModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="sealModalTitle">上传新印章</h3>
+        <button id="btnCloseSealModal" class="btn btn-xs btn-ghost">关闭</button>
+      </div>
+      <form id="sealForm" class="modal-body">
+        <input type="hidden" id="editSealId" value="" />
+        <div class="field-group" id="sealFileGroup">
+          <label class="field-label" for="sealFileInput">印章图片 (PNG / JPG)</label>
+          <input id="sealFileInput" type="file" accept="image/png,image/jpeg,image/webp" class="input" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="sealNameInput">印章/签名名称</label>
+          <input id="sealNameInput" type="text" class="input" required placeholder="如：公司公章 / 张三签名" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="sealCompanyInput">对应公司或姓名（可选）</label>
+          <input id="sealCompanyInput" type="text" class="input" placeholder="如：示例信息科技有限公司" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="sealAliasesInput">匹配别名（逗号分隔）</label>
+          <input id="sealAliasesInput" type="text" class="input" placeholder="如：示例信息, 示例科技" />
+        </div>
+        <div class="inline-row">
+          <div class="field-group flex-1">
+            <label class="field-label" for="sealDiameterInput">默认直径 (mm)</label>
+            <input id="sealDiameterInput" type="number" class="input" value="42" min="15" max="80" step="1" />
+          </div>
+          <label class="toggle-chip mt-18" id="cleanBgGroup">
+            <input id="sealCleanBgInput" type="checkbox" checked />
+            <span>自动去除白底</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-primary">保存印章</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Server Preview -->
+  <div id="previewModal" class="modal hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>后端渲染精准效果预览（当前页）</h3>
+        <button id="btnClosePreviewModal" class="btn btn-xs btn-ghost">关闭</button>
+      </div>
+      <div class="preview-modal-body">
+        <img id="serverPreviewImg" alt="Server preview" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Login Gate Overlay -->
+  <div id="loginOverlay" class="login-overlay hidden">
+    <form id="loginForm" class="login-card">
+      <div class="login-brand">
+        <span class="brand-badge">章</span>
+        <div>
+          <h2>PDF 电子签章工作台</h2>
+          <p class="subtitle">印章与签名属于敏感资源，请输入访问密码</p>
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="loginPasswordInput">访问密码</label>
+        <input
+          id="loginPasswordInput"
+          type="password"
+          class="input"
+          required
+          autocomplete="current-password"
+          placeholder="请输入访问密码"
+        />
+      </div>
+      <div id="loginError" class="login-error hidden"></div>
+      <button type="submit" class="btn btn-primary login-submit">进入工作台</button>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

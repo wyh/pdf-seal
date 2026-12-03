@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Runtime seal storage & macOS metadata
+data/
+.DS_Store

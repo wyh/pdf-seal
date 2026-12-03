@@ -1,0 +1,86 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pdf-seal-secret
+type: Opaque
+stringData:
+  # 部署前请修改为强密码
+  PDF_SEAL_PASSWORD: "change-me-strong-password"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pdf-seal
+  labels:
+    app: pdf-seal
+spec:
+  # 会话 PDF 缓存保存在进程内存中，请保持单副本
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pdf-seal
+  template:
+    metadata:
+      labels:
+        app: pdf-seal
+    spec:
+      containers:
+        - name: pdf-seal
+          image: pdf-seal:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8765
+          env:
+            - name: PDF_SEAL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pdf-seal-secret
+                  key: PDF_SEAL_PASSWORD
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 8765
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8765
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1536Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pdf-seal
+spec:
+  selector:
+    app: pdf-seal
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8765
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pdf-seal
+spec:
+  rules:
+    - host: seal.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pdf-seal
+                port:
+                  number: 80
